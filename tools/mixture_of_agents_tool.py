@@ -24,16 +24,30 @@ Architecture:
 2. Aggregator model synthesizes responses into a high-quality output
 3. Multiple layers can be used for iterative refinement (future enhancement)
 
-Models Used (via OpenRouter):
-- Reference Models: claude-opus-4.6, gemini-3-pro-preview, gpt-5.4-pro, deepseek-v3.2
-- Aggregator Model: claude-opus-4.6 (highest capability for synthesis)
+Models Used (hybrid, by default):
+- Reference Models: a mix of local Ollama models (free, parallel, run on your
+  own hardware) and frontier OpenRouter models
+- Aggregator Model: claude-opus-4.6 via OpenRouter (highest capability for synthesis)
+
+Local Ollama Support:
+    Any entry in REFERENCE_MODELS (or AGGREGATOR_MODEL) prefixed with
+    "ollama/" is routed to a local Ollama server instead of OpenRouter, e.g.
+    "ollama/qwen2.5:14b". This lets reference models run for free on local
+    hardware while the aggregator still uses a strong cloud model for
+    synthesis -- or the whole pipeline can run fully local if every model is
+    ollama-prefixed. If the local Ollama server is unreachable, that
+    reference model fails fast (no wasted retries) and the tool falls back
+    to whichever reference models did respond, per MIN_SUCCESSFUL_REFERENCES.
 
 Configuration:
-    To customize the MoA setup, modify the configuration constants at the top of this file:
+    To customize the MoA setup, modify the configuration constants at the top
+    of this file, or override them per-deployment via the `moa:` section of
+    config.yaml (see cli-config.yaml.example):
     - REFERENCE_MODELS: List of models for generating diverse initial responses
     - AGGREGATOR_MODEL: Model used to synthesize the final response
     - REFERENCE_TEMPERATURE/AGGREGATOR_TEMPERATURE: Sampling temperatures
     - MIN_SUCCESSFUL_REFERENCES: Minimum successful models needed to proceed
+    - ollama_base_url: Local Ollama server endpoint (default http://localhost:11434/v1)
 
 Usage:
     from mixture_of_agents_tool import mixture_of_agents_tool
@@ -60,17 +74,125 @@ logger = logging.getLogger(__name__)
 
 # Configuration for MoA processing
 # Reference models - these generate diverse initial responses in parallel.
-# Keep this list aligned with current top-tier OpenRouter frontier options.
+# Hybrid by default: "ollama/<tag>" entries run for free on a local Ollama
+# server (see _get_ollama_client below); the rest route through OpenRouter.
+# Local entries that fail (Ollama not running, model not pulled) fail fast
+# and simply drop out -- MIN_SUCCESSFUL_REFERENCES still governs the floor.
 REFERENCE_MODELS = [
+    "ollama/qwen2.5:14b",
+    "ollama/llama3.1:8b",
     "anthropic/claude-opus-4.6",
-    "google/gemini-2.5-pro",
-    "openai/gpt-5.4-pro",
     "deepseek/deepseek-v3.2",
 ]
 
 # Aggregator model - synthesizes reference responses into final output.
 # Prefer the strongest synthesis model in the current OpenRouter lineup.
+# Can also be "ollama/<tag>" for a fully local pipeline.
 AGGREGATOR_MODEL = "anthropic/claude-opus-4.6"
+
+# Default local Ollama endpoint (OpenAI-compatible). Overridable via
+# moa.ollama_base_url in config.yaml or the OLLAMA_BASE_URL env var.
+DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434/v1"
+
+_OLLAMA_MODEL_PREFIXES = ("ollama/", "ollama:")
+
+# Substrings identifying "service unreachable" errors (local Ollama server
+# not running, wrong port, etc.) as opposed to transient rate limits or
+# invalid requests. These fail fast instead of burning through the retry
+# loop's exponential backoff, since retrying a dead local server wastes the
+# whole MoA call's latency waiting on a model that was never going to answer.
+_UNREACHABLE_ERROR_MARKERS = (
+    "connection refused",
+    "connect call failed",
+    "errno 111",
+    "connection error",
+    "failed to establish a new connection",
+    "cannot connect to host",
+    "name or service not known",
+    "max retries exceeded",
+    "connecterror",
+)
+
+
+def _load_moa_config() -> Dict[str, Any]:
+    """Load the `moa:` section from CLI_CONFIG or persistent config.yaml.
+
+    Mirrors tools/delegate_tool.py's _load_config() pattern so `moa.*`
+    settings are picked up regardless of entry point (CLI, gateway, cron).
+    """
+    try:
+        from cli import CLI_CONFIG
+
+        cfg = CLI_CONFIG.get("moa") or {}
+        if cfg:
+            return cfg
+    except Exception:
+        pass
+    try:
+        from hermes_cli.config import load_config
+
+        full = load_config()
+        return full.get("moa") or {}
+    except Exception:
+        return {}
+
+
+def _split_ollama_model(model: str) -> Optional[str]:
+    """Return the bare Ollama model tag if `model` is ollama-prefixed, else None."""
+    for prefix in _OLLAMA_MODEL_PREFIXES:
+        if model.startswith(prefix):
+            return model[len(prefix):]
+    return None
+
+
+def _get_ollama_base_url() -> str:
+    cfg = _load_moa_config()
+    return (
+        str(cfg.get("ollama_base_url") or "").strip()
+        or os.getenv("OLLAMA_BASE_URL", "").strip()
+        or DEFAULT_OLLAMA_BASE_URL
+    )
+
+
+def _get_ollama_client(model: str):
+    """Build an async OpenAI-compatible client pointed at the local Ollama server.
+
+    Reuses the centralized provider router (resolve_provider_client) so auth
+    headers, retries, and client construction stay consistent with the rest
+    of Hermes rather than hand-rolling a new client.
+    """
+    from agent.auxiliary_client import resolve_provider_client
+
+    base_url = _get_ollama_base_url()
+    client, resolved_model = resolve_provider_client(
+        "custom",
+        model=model,
+        async_mode=True,
+        explicit_base_url=base_url,
+        explicit_api_key="ollama",
+    )
+    if client is None:
+        raise ValueError(f"Could not build local Ollama client for '{model}' (base_url={base_url})")
+    return client, resolved_model
+
+
+def _resolve_moa_client_and_model(model: str):
+    """Route a MoA model slug to its client.
+
+    "ollama/<tag>" -> local Ollama server; anything else -> shared OpenRouter
+    client. Returns (client, bare_model_name_for_api_call).
+    """
+    ollama_model = _split_ollama_model(model)
+    if ollama_model is not None:
+        return _get_ollama_client(ollama_model)
+    return _get_openrouter_client(), model
+
+
+def _is_unreachable_error(error_str: str) -> bool:
+    """True when an error looks like 'service not running' rather than a
+    transient rate limit/invalid-request error that's worth retrying."""
+    lowered = error_str.lower()
+    return any(marker in lowered for marker in _UNREACHABLE_ERROR_MARKERS)
 
 # Temperature settings optimized for MoA performance
 REFERENCE_TEMPERATURE = 0.6  # Balanced creativity for diverse perspectives
@@ -122,13 +244,20 @@ async def _run_reference_model_safe(
     Returns:
         tuple[str, str, bool]: (model_name, response_content_or_error, success_flag)
     """
+    try:
+        client, api_model = _resolve_moa_client_and_model(model)
+    except Exception as e:
+        error_msg = f"{model} failed to build client: {e}"
+        logger.error("%s", error_msg, exc_info=True)
+        return model, error_msg, False
+
     for attempt in range(max_retries):
         try:
             logger.info("Querying %s (attempt %s/%s)", model, attempt + 1, max_retries)
-            
+
             # Build parameters for the API call
             api_params = {
-                "model": model,
+                "model": api_model,
                 "messages": [{"role": "user", "content": user_prompt}],
                 "max_tokens": max_tokens,
                 "extra_body": {
@@ -138,14 +267,14 @@ async def _run_reference_model_safe(
                     }
                 }
             }
-            
+
             # GPT models (especially gpt-4o-mini) don't support custom temperature values
             # Only include temperature for non-GPT models
-            if not model.lower().startswith('gpt-'):
+            if not api_model.lower().startswith('gpt-'):
                 api_params["temperature"] = temperature
-            
-            response = await _get_openrouter_client().chat.completions.create(**api_params)
-            
+
+            response = await client.chat.completions.create(**api_params)
+
             content = extract_content_or_reasoning(response)
             if not content:
                 # Reasoning-only response — let the retry loop handle it
@@ -155,9 +284,18 @@ async def _run_reference_model_safe(
                     continue
             logger.info("%s responded (%s characters)", model, len(content))
             return model, content, True
-            
+
         except Exception as e:
             error_str = str(e)
+
+            if _is_unreachable_error(error_str):
+                # Local Ollama server (or other endpoint) isn't reachable --
+                # retrying with exponential backoff just delays the whole MoA
+                # call for a model that was never going to answer. Fail fast.
+                error_msg = f"{model} unreachable, skipping retries: {error_str}"
+                logger.warning("%s", error_msg)
+                return model, error_msg, False
+
             # Keep retry-path logging concise; full tracebacks are reserved for
             # terminal failure paths so long-running MoA retries don't flood logs.
             if "invalid" in error_str.lower():
@@ -182,25 +320,31 @@ async def _run_aggregator_model(
     system_prompt: str,
     user_prompt: str,
     temperature: float = AGGREGATOR_TEMPERATURE,
-    max_tokens: int = None
+    max_tokens: int = None,
+    model: Optional[str] = None,
 ) -> str:
     """
     Run the aggregator model to synthesize the final response.
-    
+
     Args:
         system_prompt (str): System prompt with all reference responses
         user_prompt (str): Original user query
         temperature (float): Focused temperature for consistent aggregation
         max_tokens (int): Maximum tokens in final response
-        
+        model (str): Aggregator model to use (defaults to AGGREGATOR_MODEL;
+            may be "ollama/<tag>" to run locally)
+
     Returns:
         str: Synthesized final response
     """
-    logger.info("Running aggregator model: %s", AGGREGATOR_MODEL)
+    agg_model = model or AGGREGATOR_MODEL
+    logger.info("Running aggregator model: %s", agg_model)
+
+    client, api_model = _resolve_moa_client_and_model(agg_model)
 
     # Build parameters for the API call
     api_params = {
-        "model": AGGREGATOR_MODEL,
+        "model": api_model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
@@ -216,17 +360,17 @@ async def _run_aggregator_model(
 
     # GPT models (especially gpt-4o-mini) don't support custom temperature values
     # Only include temperature for non-GPT models
-    if not AGGREGATOR_MODEL.lower().startswith('gpt-'):
+    if not api_model.lower().startswith('gpt-'):
         api_params["temperature"] = temperature
 
-    response = await _get_openrouter_client().chat.completions.create(**api_params)
+    response = await client.chat.completions.create(**api_params)
 
     content = extract_content_or_reasoning(response)
 
     # Retry once on empty content (reasoning-only response)
     if not content:
         logger.warning("Aggregator returned empty content, retrying once")
-        response = await _get_openrouter_client().chat.completions.create(**api_params)
+        response = await client.chat.completions.create(**api_params)
         content = extract_content_or_reasoning(response)
 
     logger.info("Aggregation complete (%s characters)", len(content))
@@ -298,15 +442,24 @@ async def mixture_of_agents_tool(
     try:
         logger.info("Starting Mixture-of-Agents processing...")
         logger.info("Query: %s", user_prompt[:100])
-        
-        # Validate API key availability
-        if not os.getenv("OPENROUTER_API_KEY"):
-            raise ValueError("OPENROUTER_API_KEY environment variable not set")
-        
-        # Use provided models or defaults
-        ref_models = reference_models or REFERENCE_MODELS
-        agg_model = aggregator_model or AGGREGATOR_MODEL
-        
+
+        # Use provided models, then config.yaml `moa:` overrides, then defaults
+        moa_cfg = _load_moa_config()
+        ref_models = reference_models or moa_cfg.get("reference_models") or REFERENCE_MODELS
+        agg_model = aggregator_model or moa_cfg.get("aggregator_model") or AGGREGATOR_MODEL
+
+        # Only require an OpenRouter key when at least one configured model
+        # actually routes there -- a fully-local ("ollama/*") setup needs no
+        # cloud credentials at all.
+        needs_openrouter = any(_split_ollama_model(m) is None for m in ref_models) or (
+            _split_ollama_model(agg_model) is None
+        )
+        if needs_openrouter and not os.getenv("OPENROUTER_API_KEY"):
+            raise ValueError(
+                "OPENROUTER_API_KEY environment variable not set "
+                "(required because reference_models/aggregator_model include non-Ollama entries)"
+            )
+
         logger.info("Using %s reference models in 2-layer MoA architecture", len(ref_models))
         
         # Layer 1: Generate diverse responses from reference models (with failure handling)
@@ -352,7 +505,8 @@ async def mixture_of_agents_tool(
         final_response = await _run_aggregator_model(
             aggregator_system_prompt,
             user_prompt,
-            AGGREGATOR_TEMPERATURE
+            AGGREGATOR_TEMPERATURE,
+            model=agg_model,
         )
         
         # Calculate processing time
@@ -412,29 +566,45 @@ async def mixture_of_agents_tool(
 def check_moa_requirements() -> bool:
     """
     Check if all requirements for MoA tools are met.
-    
+
+    A fully-local configuration (every reference model AND the aggregator
+    prefixed with "ollama/") needs no cloud credentials at all. Otherwise
+    OPENROUTER_API_KEY is required for whichever models route there.
+
     Returns:
         bool: True if requirements are met, False otherwise
     """
+    cfg = _load_moa_config()
+    ref_models = cfg.get("reference_models") or REFERENCE_MODELS
+    agg_model = cfg.get("aggregator_model") or AGGREGATOR_MODEL
+    needs_openrouter = any(_split_ollama_model(m) is None for m in ref_models) or (
+        _split_ollama_model(agg_model) is None
+    )
+    if not needs_openrouter:
+        return True
     return check_openrouter_api_key()
 
 
 
 def get_moa_configuration() -> Dict[str, Any]:
     """
-    Get the current MoA configuration settings.
-    
+    Get the current MoA configuration settings (config.yaml overrides applied).
+
     Returns:
         Dict[str, Any]: Dictionary containing all configuration parameters
     """
+    cfg = _load_moa_config()
+    ref_models = cfg.get("reference_models") or REFERENCE_MODELS
+    agg_model = cfg.get("aggregator_model") or AGGREGATOR_MODEL
     return {
-        "reference_models": REFERENCE_MODELS,
-        "aggregator_model": AGGREGATOR_MODEL,
+        "reference_models": ref_models,
+        "aggregator_model": agg_model,
         "reference_temperature": REFERENCE_TEMPERATURE,
         "aggregator_temperature": AGGREGATOR_TEMPERATURE,
         "min_successful_references": MIN_SUCCESSFUL_REFERENCES,
-        "total_reference_models": len(REFERENCE_MODELS),
-        "failure_tolerance": f"{len(REFERENCE_MODELS) - MIN_SUCCESSFUL_REFERENCES}/{len(REFERENCE_MODELS)} models can fail"
+        "total_reference_models": len(ref_models),
+        "failure_tolerance": f"{len(ref_models) - MIN_SUCCESSFUL_REFERENCES}/{len(ref_models)} models can fail",
+        "ollama_base_url": _get_ollama_base_url(),
     }
 
 
@@ -517,7 +687,7 @@ from tools.registry import registry
 
 MOA_SCHEMA = {
     "name": "mixture_of_agents",
-    "description": "Route a hard problem through multiple frontier LLMs collaboratively. Makes 5 API calls (4 reference models + 1 aggregator) with maximum reasoning effort — use sparingly for genuinely difficult problems. Best for: complex math, advanced algorithms, multi-step analytical reasoning, problems benefiting from diverse perspectives.",
+    "description": "Route a hard problem through multiple LLMs collaboratively (hybrid local Ollama + frontier cloud models by default). Makes 5 API calls (4 reference models + 1 aggregator) with maximum reasoning effort — use sparingly for genuinely difficult problems. Best for: complex math, advanced algorithms, multi-step analytical reasoning, problems benefiting from diverse perspectives.",
     "parameters": {
         "type": "object",
         "properties": {

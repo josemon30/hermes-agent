@@ -10,7 +10,14 @@ Matches OpenClaw's 9-tool MCP channel bridge surface:
   events_poll, events_wait, messages_send, permissions_list_open,
   permissions_respond
 
-Plus: channels_list (Hermes-specific extra)
+Plus, Hermes-specific extras:
+  channels_list  — available send targets across platforms
+  agent_run      — launch an isolated Hermes agent on a task (not just
+                   browse/send in existing conversations) and get its final
+                   response back. Runs whatever Hermes is configured to use
+                   (OpenRouter, Nous, a local Ollama model, etc.) and can
+                   enable the `moa` toolset for hybrid local+cloud
+                   Mixture-of-Agents reasoning on hard problems.
 
 Usage:
     hermes mcp serve
@@ -29,6 +36,7 @@ MCP client config (e.g. claude_desktop_config.json):
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -36,9 +44,10 @@ import re
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("hermes.mcp_serve")
 
@@ -132,6 +141,100 @@ def _coerce_int(
     except (TypeError, ValueError):
         coerced = default
     return max(minimum, min(coerced, maximum))
+
+
+# ---------------------------------------------------------------------------
+# agent_run — launch an isolated Hermes agent conversation
+# ---------------------------------------------------------------------------
+
+_AGENT_RUN_DEFAULT_TOOLSETS = ["terminal", "file", "web", "moa"]
+_AGENT_RUN_MAX_CONCURRENT = 3
+_AGENT_RUN_DEFAULT_TIMEOUT_S = 300
+_AGENT_RUN_MAX_TIMEOUT_S = 1800
+_agent_run_semaphore = threading.Semaphore(_AGENT_RUN_MAX_CONCURRENT)
+
+
+def _resolve_agent_run_toolsets(toolsets: Optional[List[str]]) -> List[str]:
+    """Validate requested toolsets against known toolset names.
+
+    Unknown names are dropped (rather than raising) since an MCP client
+    guessing a toolset name shouldn't crash the whole run. Falls back to
+    _AGENT_RUN_DEFAULT_TOOLSETS when nothing valid remains.
+    """
+    try:
+        from toolsets import TOOLSETS
+    except Exception:
+        return list(_AGENT_RUN_DEFAULT_TOOLSETS)
+
+    if not toolsets:
+        return list(_AGENT_RUN_DEFAULT_TOOLSETS)
+
+    valid = [t for t in toolsets if t in TOOLSETS]
+    dropped = [t for t in toolsets if t not in TOOLSETS]
+    if dropped:
+        logger.debug("agent_run: dropping unknown toolsets: %s", dropped)
+    return valid or list(_AGENT_RUN_DEFAULT_TOOLSETS)
+
+
+def _run_isolated_agent(
+    prompt: str,
+    *,
+    toolsets: Optional[List[str]] = None,
+    model: Optional[str] = None,
+    max_iterations: int = 50,
+    agent_ref: Optional[list] = None,
+) -> Dict[str, Any]:
+    """Build a standalone AIAgent and run one conversation turn to completion.
+
+    Blocking — callers must invoke this from a thread executor. Mirrors the
+    pattern used by the API server platform adapter's ``_create_agent`` /
+    ``_run_agent`` (gateway/platforms/api_server.py): a fresh agent per call
+    with no shared parent/session state, so it can be driven directly from
+    an MCP tool without a running gateway session.
+
+    If ``agent_ref`` is a one-element list, the constructed AIAgent is
+    stashed at ``agent_ref[0]`` before the (blocking) conversation begins,
+    so the caller can call ``agent.interrupt()`` from another thread on
+    timeout -- same mechanism the API server's streaming endpoint uses.
+    """
+    from run_agent import AIAgent
+    from gateway.run import _resolve_runtime_agent_kwargs, _resolve_gateway_model
+
+    runtime_kwargs = _resolve_runtime_agent_kwargs()
+    effective_model = model or _resolve_gateway_model()
+    effective_toolsets = _resolve_agent_run_toolsets(toolsets)
+    session_id = str(uuid.uuid4())
+
+    agent = AIAgent(
+        model=effective_model,
+        **runtime_kwargs,
+        max_iterations=max_iterations,
+        quiet_mode=True,
+        enabled_toolsets=effective_toolsets,
+        session_id=session_id,
+        platform="mcp_server",
+        session_db=_get_session_db(),
+        skip_context_files=True,
+    )
+    if agent_ref is not None:
+        agent_ref[0] = agent
+
+    result = agent.run_conversation(
+        user_message=prompt,
+        conversation_history=[],
+        task_id=session_id,
+    )
+    result = result if isinstance(result, dict) else {"final_response": str(result)}
+
+    return {
+        "session_id": getattr(agent, "session_id", session_id),
+        "model": effective_model,
+        "toolsets": effective_toolsets,
+        "final_response": result.get("final_response"),
+        "completed": result.get("completed", True),
+        "api_calls": result.get("api_calls"),
+        "error": result.get("error"),
+    }
 
 
 def _extract_message_content(msg: dict) -> str:
@@ -458,9 +561,14 @@ def create_mcp_server(event_bridge: Optional[EventBridge] = None) -> "FastMCP":
     mcp = FastMCP(
         "hermes",
         instructions=(
-            "Hermes Agent messaging bridge. Use these tools to interact with "
-            "conversations across Telegram, Discord, Slack, WhatsApp, Signal, "
-            "Matrix, and other connected platforms."
+            "Hermes Agent bridge. Use conversations_list/messages_read/"
+            "messages_send/etc. to interact with existing conversations across "
+            "Telegram, Discord, Slack, WhatsApp, Signal, Matrix, and other "
+            "connected platforms. Use agent_run to hand a NEW task to an "
+            "isolated Hermes agent (its own model/provider -- possibly a "
+            "local Ollama model -- and its own tools) and get back the final "
+            "result, rather than only observing conversations that already "
+            "exist."
         ),
     )
 
@@ -817,6 +925,95 @@ def create_mcp_server(event_bridge: Optional[EventBridge] = None) -> "FastMCP":
                         })
 
         return json.dumps({"count": len(channels), "channels": channels}, indent=2)
+
+    # -- agent_run -----------------------------------------------------------
+
+    @mcp.tool()
+    async def agent_run(
+        prompt: str,
+        toolsets: Optional[List[str]] = None,
+        model: Optional[str] = None,
+        max_iterations: int = 50,
+        timeout_s: int = _AGENT_RUN_DEFAULT_TIMEOUT_S,
+    ) -> str:
+        """Launch an isolated Hermes agent on a task and return its result.
+
+        Unlike the other tools in this bridge (which browse/send messages in
+        *existing* platform conversations), this spins up a fresh, isolated
+        Hermes AIAgent -- its own terminal session, tool state, and
+        conversation -- runs it to completion (or until timeout_s), and
+        returns its final response. Use it to hand real work to Hermes and
+        whatever it's configured to use (including a local Ollama model),
+        rather than only observing conversations that already exist.
+
+        Each run is independent: no shared history with the caller or with
+        other agent_run calls. At most a few runs execute concurrently;
+        excess calls return an error asking the client to retry.
+
+        Args:
+            prompt: The task or question for the Hermes agent to work on.
+            toolsets: Toolset names to enable (default: terminal, file, web,
+                moa). Unknown names are dropped silently. Run
+                `hermes chat --list-toolsets` locally to see all options.
+            model: Override the model for this run (default: Hermes's
+                configured main model, e.g. a local Ollama model).
+            max_iterations: Max tool-calling turns before stopping (default 50).
+            timeout_s: Max seconds before interrupting the run (default 300,
+                capped at 1800).
+        """
+        if not prompt or not prompt.strip():
+            return json.dumps({"error": "prompt is required"})
+
+        timeout_s = _coerce_int(
+            timeout_s,
+            default=_AGENT_RUN_DEFAULT_TIMEOUT_S,
+            minimum=10,
+            maximum=_AGENT_RUN_MAX_TIMEOUT_S,
+        )
+        max_iterations = _coerce_int(max_iterations, default=50, minimum=1, maximum=200)
+
+        if not _agent_run_semaphore.acquire(blocking=False):
+            return json.dumps({
+                "error": (
+                    f"Too many concurrent agent_run calls (max "
+                    f"{_AGENT_RUN_MAX_CONCURRENT}). Try again shortly."
+                ),
+            })
+
+        agent_ref: list = [None]
+        loop = asyncio.get_running_loop()
+
+        def _run() -> Dict[str, Any]:
+            return _run_isolated_agent(
+                prompt,
+                toolsets=toolsets,
+                model=model,
+                max_iterations=max_iterations,
+                agent_ref=agent_ref,
+            )
+
+        try:
+            try:
+                result = await asyncio.wait_for(
+                    loop.run_in_executor(None, _run), timeout=timeout_s
+                )
+            except asyncio.TimeoutError:
+                agent = agent_ref[0]
+                if agent is not None:
+                    try:
+                        agent.interrupt(f"agent_run timed out after {timeout_s}s")
+                    except Exception as exc:
+                        logger.debug("agent_run: interrupt on timeout failed: %s", exc)
+                return json.dumps({
+                    "error": f"agent_run timed out after {timeout_s}s",
+                    "timed_out": True,
+                })
+            return json.dumps(result, indent=2, default=str)
+        except Exception as e:
+            logger.error("agent_run failed: %s", e, exc_info=True)
+            return json.dumps({"error": f"agent_run failed: {e}"})
+        finally:
+            _agent_run_semaphore.release()
 
     # -- permissions_list_open ---------------------------------------------
 

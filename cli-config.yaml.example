@@ -719,7 +719,7 @@ platform_toolsets:
 #   image_gen    - image_generate  (requires FAL_KEY)
 #   skills       - skills_list, skill_view
 #   skills_hub   - skill_hub (search/install/manage from online registries — user-driven only)
-#   moa          - mixture_of_agents  (requires OPENROUTER_API_KEY)
+#   moa          - mixture_of_agents  (hybrid: local Ollama + OpenRouter, see moa: section below)
 #   todo         - todo (in-memory task planning, no deps)
 #   tts          - text_to_speech  (Edge TTS free, or ELEVENLABS/OPENAI/MINIMAX/MISTRAL key)
 #   cronjob      - cronjob (create/list/update/pause/resume/run/remove scheduled tasks)
@@ -745,7 +745,7 @@ platform_toolsets:
 #   vision       - Image analysis (vision_analyze)
 #   image_gen    - Image generation with FLUX (image_generate)
 #   skills       - Load skill documents (skills_list, skill_view)
-#   moa          - Mixture of Agents reasoning (mixture_of_agents)
+#   moa          - Mixture of Agents reasoning, hybrid Ollama+OpenRouter (mixture_of_agents)
 #   todo         - Task planning and tracking for multi-step work
 #   memory       - Persistent memory across sessions (personal notes + user profile)
 #   session_search - Search and recall past conversations (FTS5 + Gemini Flash summarization)
@@ -884,6 +884,27 @@ delegation:
   # provider: "openrouter"                    # Override provider for subagents (empty = inherit parent)
   #                                           # Resolves full credentials (base_url, api_key) automatically.
   #                                           # Supported: openrouter, nous, zai, kimi-coding, minimax
+
+# =============================================================================
+# Mixture of Agents (MoA)
+# =============================================================================
+# The mixture_of_agents tool (toolset: moa) runs multiple LLMs in parallel as
+# "reference models", then synthesizes their answers with an "aggregator"
+# model. Any model entry prefixed with "ollama/" is routed to a local Ollama
+# server instead of OpenRouter — free, parallel, runs on your own hardware.
+# Mix local and cloud entries for a hybrid pipeline (the shipped default),
+# or prefix every entry with "ollama/" (including aggregator_model) to run
+# fully local with no OPENROUTER_API_KEY required.
+# moa:
+#   reference_models:                         # Default: 2 local Ollama models + 2 OpenRouter models
+#     - "ollama/qwen2.5:14b"                  # Pull first: `ollama pull qwen2.5:14b`
+#     - "ollama/llama3.1:8b"
+#     - "anthropic/claude-opus-4.6"
+#     - "deepseek/deepseek-v3.2"
+#   aggregator_model: "anthropic/claude-opus-4.6"  # Set to "ollama/<tag>" for a fully local pipeline
+#   ollama_base_url: "http://localhost:11434/v1"   # Local Ollama server (OpenAI-compatible endpoint)
+#                                              # A model unreachable at this URL fails fast (no retry
+#                                              # backoff) and simply drops out of the reference layer.
 
 # =============================================================================
 # Honcho Integration (Cross-Session User Modeling)

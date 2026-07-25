@@ -820,6 +820,100 @@ class TestE2EChannelsList:
         assert "discord:789" in targets
         assert "slack:C1234" in targets
 
+
+class TestResolveAgentRunToolsets:
+    def test_defaults_when_none_given(self):
+        from mcp_serve import _resolve_agent_run_toolsets, _AGENT_RUN_DEFAULT_TOOLSETS
+        assert _resolve_agent_run_toolsets(None) == list(_AGENT_RUN_DEFAULT_TOOLSETS)
+        assert _resolve_agent_run_toolsets([]) == list(_AGENT_RUN_DEFAULT_TOOLSETS)
+
+    def test_filters_unknown_toolsets(self):
+        from mcp_serve import _resolve_agent_run_toolsets
+        result = _resolve_agent_run_toolsets(["terminal", "not-a-real-toolset"])
+        assert result == ["terminal"]
+
+    def test_falls_back_to_default_when_all_unknown(self):
+        from mcp_serve import _resolve_agent_run_toolsets, _AGENT_RUN_DEFAULT_TOOLSETS
+        result = _resolve_agent_run_toolsets(["definitely-not-real"])
+        assert result == list(_AGENT_RUN_DEFAULT_TOOLSETS)
+
+
+class TestE2EAgentRun:
+    def test_missing_prompt_errors(self, mcp_server_e2e, _event_loop):
+        server, _ = mcp_server_e2e
+        result = _run_tool(server, "agent_run", {"prompt": ""})
+        assert "error" in result
+
+    def test_success_delegates_to_isolated_agent(self, mcp_server_e2e, _event_loop, monkeypatch):
+        server, _ = mcp_server_e2e
+        stub = MagicMock(return_value={
+            "session_id": "sid-123",
+            "model": "anthropic/claude-opus-4.6",
+            "toolsets": ["terminal", "file", "web", "moa"],
+            "final_response": "done",
+            "completed": True,
+            "api_calls": 2,
+            "error": None,
+        })
+        monkeypatch.setattr("mcp_serve._run_isolated_agent", stub)
+
+        result = _run_tool(server, "agent_run", {"prompt": "do the thing"})
+
+        assert result["final_response"] == "done"
+        assert result["session_id"] == "sid-123"
+        stub.assert_called_once()
+        _, kwargs = stub.call_args
+        assert kwargs["max_iterations"] == 50
+        assert kwargs["agent_ref"] == [None]
+
+    def test_unknown_toolsets_still_runs_with_defaults(self, mcp_server_e2e, _event_loop, monkeypatch):
+        server, _ = mcp_server_e2e
+        stub = MagicMock(return_value={"final_response": "ok", "session_id": "s", "model": "m",
+                                        "toolsets": [], "completed": True, "api_calls": 1, "error": None})
+        monkeypatch.setattr("mcp_serve._run_isolated_agent", stub)
+
+        result = _run_tool(server, "agent_run", {"prompt": "hi", "toolsets": ["bogus-toolset"]})
+
+        assert result["final_response"] == "ok"
+        _, kwargs = stub.call_args
+        assert kwargs["toolsets"] == ["bogus-toolset"]  # raw pass-through; filtering happens inside _run_isolated_agent
+
+    def test_concurrency_limit_returns_error_without_running(
+        self, mcp_server_e2e, _event_loop, monkeypatch
+    ):
+        import mcp_serve as mcp_serve_module
+
+        server, _ = mcp_server_e2e
+        stub = MagicMock(return_value={"final_response": "unused"})
+        monkeypatch.setattr("mcp_serve._run_isolated_agent", stub)
+
+        # Saturate the semaphore so the next call is rejected fast.
+        acquired = [
+            mcp_serve_module._agent_run_semaphore.acquire(blocking=False)
+            for _ in range(mcp_serve_module._AGENT_RUN_MAX_CONCURRENT)
+        ]
+        assert all(acquired)
+        try:
+            result = _run_tool(server, "agent_run", {"prompt": "hi"})
+            assert "error" in result
+            assert "concurrent" in result["error"].lower()
+            stub.assert_not_called()
+        finally:
+            for _ in acquired:
+                mcp_serve_module._agent_run_semaphore.release()
+
+    def test_exception_from_isolated_agent_is_reported_as_error(
+        self, mcp_server_e2e, _event_loop, monkeypatch
+    ):
+        server, _ = mcp_server_e2e
+        monkeypatch.setattr(
+            "mcp_serve._run_isolated_agent",
+            MagicMock(side_effect=RuntimeError("boom")),
+        )
+        result = _run_tool(server, "agent_run", {"prompt": "hi"})
+        assert "error" in result
+        assert "boom" in result["error"]
+
     def test_channels_platform_filter(self, mcp_server_e2e, _event_loop):
         server, _ = mcp_server_e2e
         result = _run_tool(server, "channels_list", {"platform": "slack"})
@@ -932,7 +1026,7 @@ class TestToolRegistration:
         expected = {
             "conversations_list", "conversation_get", "messages_read",
             "attachments_fetch", "events_poll", "events_wait",
-            "messages_send", "channels_list",
+            "messages_send", "channels_list", "agent_run",
             "permissions_list_open", "permissions_respond",
         }
         assert expected == tool_names, f"Missing: {expected - tool_names}, Extra: {tool_names - expected}"
