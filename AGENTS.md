@@ -4,6 +4,11 @@ Instructions for AI coding assistants and developers working on the hermes-agent
 
 **Never give up on the right solution.**
 
+**Read [`ENGINEERING_DIRECTIVE.md`](ENGINEERING_DIRECTIVE.md) first.** This
+file covers how the codebase works; the directive covers how to decide when
+the answer isn't written down — design, scope, dependencies, verification.
+It's short. On repo-specific policy, this file wins.
+
 ## Development Environment
 
 ```bash

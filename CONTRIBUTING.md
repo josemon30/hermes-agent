@@ -2,6 +2,8 @@
 
 Thank you for contributing to Hermes Agent! This guide covers everything you need: setting up your dev environment, understanding the architecture, deciding what to build, and getting your PR merged.
 
+Before your first change, read [`ENGINEERING_DIRECTIVE.md`](ENGINEERING_DIRECTIVE.md) — the standing rules on design, scope, dependencies, and verification that apply to every PR in this repo.
+
 ---
 
 ## Contribution Priorities
